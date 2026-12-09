@@ -4,6 +4,8 @@ module Orchestrator
   class ProcessBackgroundQueue
     include Mandate
 
+    # We keep at most this many background jobs ready for invokers. The rest
+    # stay on the website's list.
     MAX_QUEUE_LENGTH = 10
 
     def call
@@ -39,7 +41,7 @@ module Orchestrator
         return
       end
 
-      count = MAX_QUEUE_LENGTH - redis.llen(Exercism::ToolingJob.key_for_queued)
+      count = MAX_QUEUE_LENGTH - redis.llen(Queue.instance.ready_background_key)
 
       # This can be zero or a negative number
       return if count < 1

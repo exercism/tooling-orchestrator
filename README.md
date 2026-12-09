@@ -36,7 +36,9 @@ Invokers ask for work with `GET /jobs/next`. An invoker can add `?wait=<seconds>
 
 When an invoker takes a job, the orchestrator gives the job a deadline, called a lease. If the invoker doesn't report a result before the deadline, the orchestrator assumes that the machine has died, and puts the job back on the queue for another machine. If a job goes back on the queue too many times, the orchestrator gives up and marks it as failed, with status 514 ("gave up after repeated attempts"). If the call to tell the website about a result fails, the background process will keep retrying it until the website has the result. The invoker's README lists the other status codes. `lib/orchestrator/queue.rb` explains how this works.
 
-Jobs that are queued to run in the background wait on a separate list. To move one onto the main queue, the background process first moves it to a `moving` list, then adds it to the main queue, then removes it from `moving`. If the orchestrator crashes part of the way through, the job is still in `moving`, and after 30 seconds the background process will finish the move.
+Jobs that are queued to run in the background, such as retests after an exercise changes, wait on a separate list. The orchestrator hands out a background job only when no student's job is waiting. An invoker that is waiting for a job gets a student's job as soon as it arrives, and looks for a background job once a second.
+
+The website's background list is in a different hash slot from the main queue, so the background process keeps up to 10 background jobs ready in a `background` list next to the main queue. To move a job there, the background process first moves it to a `moving` list, then adds it to `background`, then removes it from `moving`. If the orchestrator crashes part of the way through, the job is still in `moving`, and after 30 seconds the background process will finish the move.
 
 `lib/orchestrator/configuration.rb` holds the settings, such as the length of the deadline and the longest wait, as constants. `config/puma.rb` uses one of them to decide how many requests Puma can handle at once.
 

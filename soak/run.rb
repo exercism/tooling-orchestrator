@@ -333,6 +333,7 @@ module Soak
     queue = Orchestrator::Queue.instance
     {
       queue.queued_key => :llen, queue.background_key => :llen,
+      queue.ready_background_key => :llen,
       queue.leased_key => :llen, queue.deadlines_key => :hlen,
       queue.reclaims_key => :hlen, queue.reports_key => :hlen,
       queue.moving_key => :llen, queue.moving_since_key => :hlen
