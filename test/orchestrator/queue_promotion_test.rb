@@ -16,7 +16,8 @@ module Orchestrator
       id = create_job(run_in_background: true).id
 
       assert_equal id, queue.promote_from_background
-      assert_equal [id], redis.lrange(queue.queued_key, 0, -1)
+      assert_equal [id], redis.lrange(queue.ready_background_key, 0, -1)
+      assert_equal 0, redis.llen(queue.queued_key)
       assert_equal 0, redis.llen(queue.background_key)
       assert_equal 0, redis.llen(queue.moving_key)
       assert_nil redis.hget(queue.moving_since_key, id)
@@ -24,27 +25,27 @@ module Orchestrator
 
     def test_promote_from_an_empty_background_queue
       assert_nil queue.promote_from_background
-      assert_equal 0, redis.llen(queue.queued_key)
+      assert_equal 0, redis.llen(queue.ready_background_key)
     end
 
     def test_a_promotion_interrupted_by_a_crash_is_recovered
       id = create_job(run_in_background: true).id
 
       # If a process dies after it moves the job to `moving`, but before it
-      # adds the job to the main queue, the job ends up in this state
+      # adds the job to `background`, the job ends up in this state
       queue.stubs(:complete_promotion).raises(RuntimeError)
       assert_raises(RuntimeError) { queue.promote_from_background }
       queue.unstub(:complete_promotion)
       assert_equal 0, redis.llen(queue.background_key)
-      assert_equal 0, redis.llen(queue.queued_key)
+      assert_equal 0, redis.llen(queue.ready_background_key)
 
       # Because the move may still be in progress, it is too soon to recover it
       queue.recover_promotions
-      assert_equal 0, redis.llen(queue.queued_key)
+      assert_equal 0, redis.llen(queue.ready_background_key)
 
       Timecop.travel(Time.now + Configuration::PROMOTION_TIMEOUT_SECONDS + 1)
       queue.recover_promotions
-      assert_equal [id], redis.lrange(queue.queued_key, 0, -1)
+      assert_equal [id], redis.lrange(queue.ready_background_key, 0, -1)
       assert_equal 0, redis.llen(queue.moving_key)
     end
 
@@ -55,12 +56,12 @@ module Orchestrator
       redis.lmove(queue.background_key, queue.moving_key, :left, :right)
 
       queue.recover_promotions
-      assert_equal 0, redis.llen(queue.queued_key)
+      assert_equal 0, redis.llen(queue.ready_background_key)
       assert redis.hget(queue.moving_since_key, id)
 
       Timecop.travel(Time.now + Configuration::PROMOTION_TIMEOUT_SECONDS + 1)
       queue.recover_promotions
-      assert_equal [id], redis.lrange(queue.queued_key, 0, -1)
+      assert_equal [id], redis.lrange(queue.ready_background_key, 0, -1)
     end
 
     # If a move finishes while recover_promotions is reading, it mustn't
@@ -80,7 +81,7 @@ module Orchestrator
       redis.set(queue.recovering_key(id), 1)
 
       queue.recover_promotions
-      assert_equal 0, redis.llen(queue.queued_key)
+      assert_equal 0, redis.llen(queue.ready_background_key)
     end
 
     private

@@ -8,6 +8,11 @@ module Orchestrator
   # need to keep asking.
   #
   # The website adds each job to the `queued` list (see Exercism::ToolingJob).
+  # Jobs that are queued to run in the background, such as retests after an
+  # exercise changes, wait on the `background` list. An invoker gets a job
+  # from `background` only when `queued` is empty, so a student's job never
+  # waits behind a background job.
+  #
   # When an invoker takes a job, we move the job to the `leased` list and give
   # it a deadline. Once the website knows the job's result, we remove the job
   # from `leased`. If the deadline passes first, RecoverStrandedJobs deals with
@@ -16,8 +21,9 @@ module Orchestrator
   # The queue runs on clustered Valkey. There, one command can only touch
   # several keys if they are in the same hash slot. We start the name of each
   # key added here with "{<queued>}", which puts it in the same slot as
-  # `queued`. Then LMOVE and BLMOVE can move a job from `queued` to `leased`
-  # in one step, so a crash can't lose it. The website's key keeps its name.
+  # `queued`. Then LMOVE and BLMOVE can move a job from `queued` or
+  # `background` to `leased` in one step, so a crash can't lose it. The
+  # website's key keeps its name.
   class Queue
     include Singleton
 
@@ -32,26 +38,32 @@ module Orchestrator
     # we answer the request straight away.
     BLOCKING_CHECKOUT_TIMEOUT = 0.05
 
+    # Redis treats a timeout of 0 as "wait forever", so a waiting invoker
+    # stops before the time left rounds down to it.
+    MIN_BLOCKING_SECONDS = 0.01
+
     def queued_key = Exercism::ToolingJob.key_for_queued
+    def ready_background_key = slot_key("background")
     def leased_key = slot_key("leased")
     def deadlines_key = slot_key("deadlines")
     def reclaims_key = slot_key("reclaims")
     def reports_key = slot_key("reports")
     def taken_key(id) = slot_key("taken:#{id}")
 
-    # Jobs that are queued to run in the background wait on a separate list.
-    # That list and `queued` are in different hash slots, so one command
-    # can't move a job between them. Instead, we move the job to a `moving`
-    # list in the background list's slot, and note the time. Then we add the
-    # job to `queued`, and remove it from `moving`. If we crash part of the
+    # The website adds background jobs to its own list. That list and
+    # `background` are in different hash slots, so one command can't move a
+    # job between them. Instead, we move the job to a `moving` list in the
+    # website's list's slot, and note the time. Then we add the job to
+    # `background`, and remove it from `moving`. If we crash part of the
     # way through, the job is still in `moving`, so it can't be lost.
     def background_key = Exercism::ToolingJob.key_for_queued_for_background_processing
     def moving_key = background_slot_key("moving")
     def moving_since_key = background_slot_key("moving_since")
     def recovering_key(id) = background_slot_key("recovering:#{id}")
 
-    # This moves the next background job onto the main queue. It returns the
-    # job's id, or nil if there are no background jobs.
+    # This moves the next background job from the website's list to
+    # `background`, where invokers can take it. It returns the job's id, or
+    # nil if there are no background jobs.
     def promote_from_background
       id = redis.lmove(background_key, moving_key, :left, :right)
       return nil unless id
@@ -62,7 +74,7 @@ module Orchestrator
     end
 
     # This finishes any move interrupted by a crash. If the crash came after
-    # the job reached `queued`, the job will be on the queue twice. Then
+    # the job reached `background`, the job will be on the queue twice. Then
     # either the student will get a duplicate retest, or we will drop the
     # second copy.
     #
@@ -81,12 +93,12 @@ module Orchestrator
       end
     end
 
-    # This takes the next job off the queue, moves it to `leased` and gives
-    # it a deadline. If the queue is empty and there is a wait, this waits up
-    # to that many seconds for a job to arrive. It returns the job's id, or
-    # nil if no job is available.
+    # This takes the next job, moves it to `leased` and gives it a deadline.
+    # It takes a job from `background` only if `queued` is empty. If both are
+    # empty and there is a wait, this waits up to that many seconds for a job
+    # to arrive. It returns the job's id, or nil if no job is available.
     def claim(wait: 0)
-      id = redis.lmove(queued_key, leased_key, :left, :right)
+      id = lease_next(redis)
       id ||= wait_for_job(wait) if wait.positive?
       start_deadline(id) if id
       id
@@ -181,13 +193,30 @@ module Orchestrator
     end
 
     private
-    # BLMOVE waits for a job and moves it to `leased` in one step. Waiting
-    # invokers each hold a Redis connection for the whole wait, so they get a
-    # pool of their own. If they shared the main pool, results and requeues
-    # would queue behind them.
+    def lease_next(redis)
+      redis.lmove(queued_key, leased_key, :left, :right) ||
+        redis.lmove(ready_background_key, leased_key, :left, :right)
+    end
+
+    # BLMOVE waits for a job on `queued` and moves it to `leased` in one
+    # step, so a student's job goes to a waiting invoker straight away.
+    # BLMOVE can only watch one list, so we wait in short steps, and look at
+    # `background` between them.
+    #
+    # Waiting invokers each hold a Redis connection for the whole wait, so
+    # they get a pool of their own. If they shared the main pool, results and
+    # requeues would queue behind them.
     def wait_for_job(wait)
       blocking_pool.with(timeout: BLOCKING_CHECKOUT_TIMEOUT) do |redis|
-        redis.blmove(queued_key, leased_key, :left, :right, timeout: wait)
+        ends_at = monotonic_now + wait
+        loop do
+          remaining = ends_at - monotonic_now
+          break if remaining < MIN_BLOCKING_SECONDS
+
+          timeout = [remaining, Orchestrator.config.background_check_seconds].min
+          id = redis.blmove(queued_key, leased_key, :left, :right, timeout:) || lease_next(redis)
+          break id if id
+        end
       end
     rescue ConnectionPool::TimeoutError
       nil
@@ -203,13 +232,13 @@ module Orchestrator
     BLOCKING_POOL_MUTEX = Mutex.new
 
     def complete_promotion(id)
-      redis.rpush(queued_key, id)
+      redis.rpush(ready_background_key, id)
       redis.lrem(moving_key, 1, id)
       redis.hdel(moving_since_key, id)
     end
 
     # Only one orchestrator task can recover each job, so two tasks never add
-    # the same job to `queued` twice.
+    # the same job to `background` twice.
     def take_recovery(id)
       redis.set(recovering_key(id), 1, nx: true, ex: Orchestrator.config.promotion_timeout_seconds)
     end
@@ -238,6 +267,7 @@ module Orchestrator
 
     def slot_key(name) = "{#{queued_key}}:#{name}"
     def now = Time.now.to_f
+    def monotonic_now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     def redis = Exercism.redis_tooling_client
   end
 end

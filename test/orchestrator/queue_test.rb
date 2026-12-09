@@ -9,6 +9,7 @@ module Orchestrator
 
     def test_keys_share_the_queued_hash_slot
       assert_equal "test:queued", queue.queued_key
+      assert_equal "{test:queued}:background", queue.ready_background_key
       assert_equal "{test:queued}:leased", queue.leased_key
       assert_equal "{test:queued}:deadlines", queue.deadlines_key
       assert_equal "{test:queued}:reclaims", queue.reclaims_key
@@ -24,6 +25,24 @@ module Orchestrator
       assert_equal 0, redis.llen(queue.queued_key)
       assert_equal [id], redis.lrange(queue.leased_key, 0, -1)
       assert_in_delta Time.now.to_f + Orchestrator.config.lease_seconds, queue.deadline(id), 0.01
+    end
+
+    def test_claim_takes_a_background_job_when_there_are_no_student_jobs
+      Timecop.freeze
+      id = create_job(run_in_background: true).id
+      queue.promote_from_background
+
+      assert_equal id, queue.claim
+      assert_equal [id], redis.lrange(queue.leased_key, 0, -1)
+      assert_in_delta Time.now.to_f + Orchestrator.config.lease_seconds, queue.deadline(id), 0.01
+    end
+
+    def test_claim_takes_student_jobs_before_background_jobs
+      background_ids = Array.new(3) { create_job(run_in_background: true).id }
+      background_ids.each { queue.promote_from_background }
+      student_ids = Array.new(2) { create_job.id }
+
+      assert_equal student_ids + background_ids, Array.new(5) { queue.claim }
     end
 
     def test_claim_returns_nil_when_empty
@@ -132,8 +151,10 @@ module Orchestrator
     def queue = Queue.instance
     def redis = Exercism.redis_tooling_client
 
-    def create_job
-      Exercism::ToolingJob.create!(SecureRandom.uuid, :test_runner, SecureRandom.uuid, "", :ruby, "two-fer")
+    def create_job(run_in_background: false)
+      Exercism::ToolingJob.create!(
+        SecureRandom.uuid, :test_runner, SecureRandom.uuid, "", :ruby, "two-fer", run_in_background:
+      )
     end
 
     def expire_leases

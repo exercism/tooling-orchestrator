@@ -16,6 +16,10 @@ module Orchestrator
     # Each one ties up a Puma thread and a Redis connection while it waits.
     LONG_POLL_POOL_SIZE = 32
 
+    # Redis can only wake a waiting invoker when a job arrives on `queued`.
+    # So a waiting invoker looks at `background` every this many seconds.
+    BACKGROUND_CHECK_SECONDS = 1
+
     # Puma has this many threads on top of LONG_POLL_POOL_SIZE. Invokers that
     # are sending results then never queue behind invokers that are waiting.
     SPARE_THREADS = 8
@@ -58,6 +62,7 @@ module Orchestrator
     # These readers return the values above, so tests can stub them.
     def max_wait = MAX_WAIT
     def long_poll_pool_size = LONG_POLL_POOL_SIZE
+    def background_check_seconds = BACKGROUND_CHECK_SECONDS
     def lease_seconds = LEASE_SECONDS
     def max_reclaims = MAX_RECLAIMS
     def retry_seconds = RETRY_SECONDS

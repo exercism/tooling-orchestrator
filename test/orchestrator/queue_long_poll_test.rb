@@ -23,6 +23,25 @@ module Orchestrator
       assert_equal [id], redis.lrange(queue.leased_key, 0, -1)
     end
 
+    def test_claim_with_wait_returns_a_background_job_that_arrives_mid_wait
+      Orchestrator.config.stubs(:background_check_seconds).returns(0.2)
+      job_id = SecureRandom.uuid
+      Thread.new do
+        sleep(0.3)
+        Exercism::ToolingJob.create!(job_id, :test_runner, SecureRandom.uuid, "", :ruby, "two-fer",
+                                     run_in_background: true)
+        queue.promote_from_background
+      end
+
+      started = monotonic_now
+      id = queue.claim(wait: 5)
+
+      assert_equal job_id, id
+      assert_in_delta 0.4, monotonic_now - started, 0.25
+      assert queue.deadline(id)
+      assert_equal [id], redis.lrange(queue.leased_key, 0, -1)
+    end
+
     def test_claim_with_wait_returns_nil_after_the_wait
       started = monotonic_now
       assert_nil queue.claim(wait: 0.5)
