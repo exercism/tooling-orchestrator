@@ -1,7 +1,7 @@
 #############
 ## Stage 1 ##
 #############
-FROM ruby:2.6.6-alpine3.12 as gembuilder
+FROM ruby:3.4.4-alpine3.22 as gembuilder
 
 RUN apk add --no-cache --update build-base cmake
 
@@ -14,7 +14,7 @@ RUN gem install bundler:2.4.12 && \
 #############
 ## Stage 2 ##
 #############
-FROM ruby:2.6.6-alpine3.12
+FROM ruby:3.4.4-alpine3.22
 
 WORKDIR /usr/src/app
 
